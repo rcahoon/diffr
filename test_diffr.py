@@ -133,5 +133,17 @@ class MergeTest(unittest.TestCase):
             self.assertEqual(m.cells(marker_row)[1][0], diffr.MARKER)
 
 
+
+class EditorArgsTest(unittest.TestCase):
+    def test_editor_args(self):
+        f = diffr.editor_file_args
+        self.assertEqual(f("vim", "x", 5), ["+5", "x"])
+        self.assertEqual(f("/usr/bin/nvim -p", "x", 5), ["+5", "x"])
+        self.assertEqual(f("/some/wrapper nano", "x", 5), ["+5", "x"])
+        self.assertEqual(f("code --wait", "x", 5), ["-g", "x:5"])
+        self.assertEqual(f("hx", "x", 5), ["x:5"])
+        self.assertEqual(f("unknown-editor", "x", 5), ["x"])
+
+
 if __name__ == "__main__":
     unittest.main()

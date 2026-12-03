@@ -8,6 +8,7 @@ import locale
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,8 +25,10 @@ CONTEXT = 3
 
 EQUAL, SAME, DEL, ADD, FILL, CONFLICT, MARKER = range(7)
 
-LINE_ARG_EDITORS = {"vi", "vim", "nvim", "gvim", "view", "nano", "pico", "emacs", "emacsclient",
-                    "micro", "kak", "joe", "jed", "mg", "ne", "ed"}
+PLUS_LINE_EDITORS = {"vi", "vim", "nvim", "gvim", "mvim", "view", "nano", "pico", "emacs", "emacsclient",
+                     "micro", "kak", "joe", "jed", "mg", "ne", "ed", "gedit", "mcedit"}
+GOTO_LINE_EDITORS = {"code", "code-insiders", "codium", "cursor"}
+COLON_LINE_EDITORS = {"subl", "hx", "helix", "zed"}
 
 _TOKEN_RE = re.compile(r"\w+|\s+|[^\w\s]")
 _CONFLICT_START_RE = re.compile(r"(<{7,})(?: |$)")
@@ -424,6 +427,31 @@ def editor_command():
     except OSError:
         pass
     return os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+
+
+def _editor_names(word):
+    names = {os.path.basename(word)}
+    found = shutil.which(word)
+    if found:
+        names.add(os.path.basename(os.path.realpath(found)))
+    return names | {n.split(".")[0] for n in names}
+
+
+def editor_file_args(editor, path, line):
+    """Arguments that open `path` at `line`, looking through wrappers and symlinks for a known editor."""
+    try:
+        words = shlex.split(editor)
+    except ValueError:
+        words = []
+    for word in words:
+        names = _editor_names(word)
+        if names & PLUS_LINE_EDITORS:
+            return ["+{}".format(line), path]
+        if names & GOTO_LINE_EDITORS:
+            return ["-g", "{}:{}".format(path, line)]
+        if names & COLON_LINE_EDITORS:
+            return ["{}:{}".format(path, line)]
+    return [path]
 
 
 def char_width(c):
@@ -855,27 +883,34 @@ class App:
             self.message += " ({} unresolved conflict{} remain)".format(n, "" if n == 1 else "s")
         return True
 
-    def edit(self):
+    def merged_line_from(self, row):
+        rows = self.model.rows
+        for r in range(row, len(rows)):
+            i = rows[r][MergeSession.MERGED]
+            if i is not None:
+                return i + 1
+        return max(1, len(self.merge.merged))
+
+    def edit_line(self):
+        hunks = self.model.hunks
+        if self.sel is None and self.cur_hunk is not None and self.cur_hunk < len(hunks):
+            return self.merged_line_from(hunks[self.cur_hunk][0])
         k = self.target_index()
         if k is not None:
-            line = self.merge.conflicts[k].start + 1
-        else:
-            line = 1
-            for r in range(self.top, len(self.model.rows)):
-                i = self.model.rows[r][MergeSession.MERGED]
-                if i is not None:
-                    line = i + 1
-                    break
+            return self.merge.conflicts[k].start + 1
+        for start, end in hunks:
+            if end > self.top and start < self.top + self.body_h:
+                return self.merged_line_from(max(start, self.top))
+        return self.merged_line_from(self.top)
+
+    def edit(self):
+        line = self.edit_line()
         editor = editor_command()
         fd, tmp = tempfile.mkstemp(prefix="diffr-", suffix=os.path.splitext(self.merge.merged_path)[1])
         os.close(fd)
         try:
             write_raw(tmp, self.merge.merged)
-            try:
-                name = os.path.basename(shlex.split(editor)[0])
-            except (ValueError, IndexError):
-                name = ""
-            args = (["+{}".format(line)] if name in LINE_ARG_EDITORS else []) + [tmp]
+            args = editor_file_args(editor, tmp, line)
             curses.def_prog_mode()
             curses.endwin()
             try:
