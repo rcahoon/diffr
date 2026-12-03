@@ -917,7 +917,7 @@ class App:
                 rc = subprocess.call(["sh", "-c", editor + ' "$@"', editor] + args)
             finally:
                 curses.reset_prog_mode()
-                self.scr.refresh()
+                self.scr.clearok(True)
             if rc != 0:
                 self.message = "Editor exited with status {}; changes discarded".format(rc)
                 return
