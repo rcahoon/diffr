@@ -23,8 +23,8 @@ Exit status: 0 if files are identical, 1 if they differ.
 
 `diffr --merge MERGED LOCAL REMOTE BASE` shows LOCAL | MERGED | REMOTE | BASE, aligned to MERGED and
 colored relative to BASE (yellow = unresolved conflict). On the highlighted conflict: `c/C` next/prev,
-`1`/`3`/`4` take LOCAL/REMOTE/BASE, `a`/`A` take both (either order), `e` edit in `$EDITOR`, `U` undo,
-`w` save. Exits 0 only if the saved MERGED has no conflict markers. File bytes (tabs, CRLF, encoding) are preserved.
+`1`/`3`/`4` take LOCAL/REMOTE/BASE, `a`/`A` take both (either order), `e` edit MERGED in `$EDITOR`, `U` undo.
+Every change (including undo) is written to MERGED immediately. Exits 0 only if MERGED has no conflict markers. File bytes (tabs, CRLF, encoding) are preserved.
 
 ```
 git config --global difftool.diffr.cmd '/path/to/diffr.py "$LOCAL" "$REMOTE"'

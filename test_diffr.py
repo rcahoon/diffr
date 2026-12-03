@@ -98,20 +98,33 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(diffr.parse_conflicts(lines), [diffr.Conflict(1, 3, 5, 7)])
         self.assertEqual(diffr.parse_conflicts(["<<<<<<< a", "x", "=======", "y", ">>>>>>>> b"]), [])
 
-    def test_resolve_and_save_preserves_bytes(self):
+    def test_resolve_writes_immediately_preserving_bytes(self):
         with tempfile.TemporaryDirectory() as d:
             s, paths = self.session(d)
             self.assertEqual(len(s.conflicts), 1)
-            self.assertFalse(s.resolved_on_disk)
+            self.assertFalse(s.resolved)
             s.resolve(0, "local")
             self.assertEqual(s.conflicts, [])
-            self.assertTrue(s.modified)
-            s.save()
+            self.assertTrue(s.resolved)
             with open(paths["merged"], "rb") as f:
                 self.assertEqual(f.read(), b"keep\r\n\tlocal \xff\r\ntail")
-            self.assertTrue(s.resolved_on_disk)
             s.undo()
             self.assertEqual(len(s.conflicts), 1)
+            with open(paths["merged"], "rb") as f:
+                self.assertEqual(f.read(), self.MERGED.encode("latin-1"))
+
+    def test_external_edit_is_undoable(self):
+        with tempfile.TemporaryDirectory() as d:
+            s, paths = self.session(d)
+            with open(paths["merged"], "wb") as f:
+                f.write(b"edited\n")
+            s.reload()
+            self.assertEqual(s.merged, ["edited\n"])
+            self.assertTrue(s.resolved)
+            s.undo()
+            self.assertEqual(len(s.conflicts), 1)
+            with open(paths["merged"], "rb") as f:
+                self.assertEqual(f.read(), self.MERGED.encode("latin-1"))
 
     def test_both_and_base(self):
         with tempfile.TemporaryDirectory() as d:

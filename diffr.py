@@ -11,7 +11,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import unicodedata
 from collections import namedtuple
 from itertools import zip_longest
@@ -349,11 +348,18 @@ class MergeSession:
         return self.paths[self.MERGED]
 
     def load(self):
+        self.history = []
+        self.merged = None
+        self.reload()
+
+    def reload(self):
+        """Re-read all files; an external change to MERGED becomes an undoable step."""
         local, merged, remote, base = self.paths
         self.inputs = {f: read_lines(p, self.tab_size) for f, p in ((0, local), (2, remote), (3, base))}
-        self.merged = read_raw(merged)
-        self.saved = list(self.merged)
-        self.history = []
+        lines = read_raw(merged)
+        if self.merged is not None and lines != self.merged:
+            self.history.append(self.merged)
+        self.merged = lines
         self.refresh()
 
     def refresh(self):
@@ -373,16 +379,13 @@ class MergeSession:
             self.model.update(files, special)
 
     @property
-    def modified(self):
-        return self.merged != self.saved
-
-    @property
-    def resolved_on_disk(self):
-        return not parse_conflicts([strip_eol(l) for l in self.saved])
+    def resolved(self):
+        return not self.conflicts
 
     def set_merged(self, lines):
         if lines == self.merged:
             return False
+        write_raw(self.merged_path, lines)
         self.history.append(self.merged)
         self.merged = lines
         self.refresh()
@@ -409,13 +412,10 @@ class MergeSession:
     def undo(self):
         if not self.history:
             return False
+        write_raw(self.merged_path, self.history[-1])
         self.merged = self.history.pop()
         self.refresh()
         return True
-
-    def save(self):
-        write_raw(self.merged_path, self.merged)
-        self.saved = list(self.merged)
 
 
 def editor_command():
@@ -547,7 +547,8 @@ HELP_MERGE = [
     "a / A                take LOCAL+REMOTE / REMOTE+LOCAL",
     "e                    edit MERGED in $EDITOR",
     "U                    undo",
-    "w                    save MERGED",
+    "",
+    "Changes are written to MERGED immediately.",
     "",
     "Colors are relative to BASE: green = changed vs BASE,",
     "red = BASE line changed/removed, yellow = unresolved conflict",
@@ -669,8 +670,6 @@ class App:
         lines = len(self.model.files[f])
         if self.merge:
             prefix = " {}: ".format(MergeSession.LABELS[f])
-            if f == MergeSession.MERGED and self.merge.modified:
-                prefix = " {} [+]: ".format(MergeSession.LABELS[f])
         else:
             prefix = " "
         label = "{}{} ({} line{})".format(prefix, path, lines, "" if lines == 1 else "s")
@@ -774,9 +773,7 @@ class App:
                 info = "conflict {}/{}".format(self.sel + 1, nc)
             else:
                 info = "{} conflict{}".format(nc, "" if nc == 1 else "s")
-            if self.merge.modified:
-                info += " [modified]"
-            right = "c next conflict  1/3/4 take  e edit  w save  ? help  q quit "
+            right = "c next conflict  1/3/4 take  e edit  U undo  ? help  q quit "
         else:
             nh = len(self.model.hunks)
             if nh == 0:
@@ -856,7 +853,12 @@ class App:
         if k is None:
             self.message = "No conflict on screen (press c to jump to the next one)"
             return
-        if not self.merge.resolve(k, how):
+        try:
+            ok = self.merge.resolve(k, how)
+        except OSError as e:
+            self.message = "Write failed: {}".format(e.strerror)
+            return
+        if not ok:
             self.message = "This conflict has no BASE section"
             return
         self.sel = None
@@ -864,24 +866,17 @@ class App:
         self.clamp()
 
     def undo(self):
-        if self.merge.undo():
+        try:
+            undone = self.merge.undo()
+        except OSError as e:
+            self.message = "Write failed: {}".format(e.strerror)
+            return
+        if undone:
             self.sel = None
             self.message = "Undone"
             self.clamp()
         else:
             self.message = "Nothing to undo"
-
-    def save(self):
-        try:
-            self.merge.save()
-        except OSError as e:
-            self.message = "Save failed: {}".format(e.strerror)
-            return False
-        n = len(self.merge.conflicts)
-        self.message = "Saved {}".format(self.merge.merged_path)
-        if n:
-            self.message += " ({} unresolved conflict{} remain)".format(n, "" if n == 1 else "s")
-        return True
 
     def merged_line_from(self, row):
         rows = self.model.rows
@@ -906,11 +901,9 @@ class App:
     def edit(self):
         line = self.edit_line()
         editor = editor_command()
-        fd, tmp = tempfile.mkstemp(prefix="diffr-", suffix=os.path.splitext(self.merge.merged_path)[1])
-        os.close(fd)
+        args = editor_file_args(editor, self.merge.merged_path, line)
+        before = len(self.merge.history)
         try:
-            write_raw(tmp, self.merge.merged)
-            args = editor_file_args(editor, tmp, line)
             curses.def_prog_mode()
             curses.endwin()
             try:
@@ -918,48 +911,21 @@ class App:
             finally:
                 curses.reset_prog_mode()
                 self.scr.clearok(True)
-            if rc != 0:
-                self.message = "Editor exited with status {}; changes discarded".format(rc)
-                return
-            if self.merge.set_merged(read_raw(tmp)):
-                self.sel = None
-                self.message = "Edited MERGED ({} conflict(s) left)".format(len(self.merge.conflicts))
-                self.clamp()
+            self.merge.reload()
         except OSError as e:
             self.message = "Edit failed: {}".format(e.strerror)
-        finally:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-
-    def ask(self, question, choices):
-        self.message = question
-        try:
-            while True:
-                self.draw()
-                key = self.scr.getch()
-                if key == 27:
-                    return None
-                if 0 <= key < 256 and chr(key).lower() in choices:
-                    return chr(key).lower()
-        finally:
-            self.message = None
-
-    def confirm_quit(self):
-        if not (self.merge and self.merge.modified):
-            return True
-        answer = self.ask("Save changes to MERGED before quitting? [y]es / [n]o / [c]ancel", "ync")
-        if answer == "y":
-            return self.save()
-        return answer == "n"
+            return
+        self.cur_hunk = self.sel = None
+        self.clamp()
+        if rc != 0:
+            self.message = "Editor exited with status {}".format(rc)
+        elif len(self.merge.history) > before:
+            self.message = "Edited MERGED ({} conflict(s) left)".format(len(self.merge.conflicts))
 
     def reload(self):
         try:
             if self.merge:
-                if self.merge.modified and self.ask("Discard unsaved changes and reload? [y/n]", "yn") != "y":
-                    return
-                self.merge.load()
+                self.merge.reload()
             else:
                 self.model.update([read_lines(p, self.tab_size) for p in self.model.names])
         except OSError as e:
@@ -1016,7 +982,7 @@ class App:
                 ord("1"): lambda: self.resolve("local"), ord("3"): lambda: self.resolve("remote"),
                 ord("4"): lambda: self.resolve("base"), ord("a"): lambda: self.resolve("local+remote"),
                 ord("A"): lambda: self.resolve("remote+local"),
-                ord("e"): self.edit, ord("U"): self.undo, ord("w"): self.save,
+                ord("e"): self.edit, ord("U"): self.undo,
             })
         while True:
             self.draw()
@@ -1029,8 +995,7 @@ class App:
             elif key == ord("?"):
                 self.show_help = True
             elif key in (ord("q"), 27):
-                if self.confirm_quit():
-                    return
+                return
             elif key == curses.KEY_MOUSE:
                 self.handle_mouse()
             elif key in keys:
@@ -1083,7 +1048,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     if merge:
-        return 0 if merge.resolved_on_disk else 1
+        return 0 if merge.resolved else 1
     return 1 if model.hunks else 0
 
 
